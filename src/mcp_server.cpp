@@ -9,6 +9,7 @@
 #include "mcp_server.h"
 #include <limits>
 #include <sys/stat.h>
+#include <cctype>
 
 namespace {
 bool file_exists(const std::string& path) {
@@ -83,6 +84,34 @@ void configure_peer_input_limits(httplib::Server& http) {
         return httplib::Server::HandlerResponse::Handled;
     });
 }
+
+// Token from an "Authorization: Bearer <token>" header (RFC 6750 section 2.1).
+// The scheme name is case-insensitive. A missing header, another scheme, or a
+// malformed value yields an empty token. Unlike httplib::get_bearer_token_auth()
+// this never throws on a short header and never cuts a token out of another scheme.
+std::string bearer_token(const httplib::Request& req) {
+    static const std::string scheme = "bearer";
+    const std::string value = req.get_header_value("Authorization");
+    if (value.size() <= scheme.size() || value[scheme.size()] != ' ') {
+        return {};
+    }
+    for (size_t i = 0; i < scheme.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(value[i])) != scheme[i]) {
+            return {};
+        }
+    }
+    const size_t begin = value.find_first_not_of(' ', scheme.size());
+    if (begin == std::string::npos) {
+        return {};
+    }
+    const size_t end = value.find_last_not_of(" \t");
+    std::string token = value.substr(begin, end - begin + 1);
+    if (token.find_first_of(" \t") != std::string::npos) {
+        return {};
+    }
+    return token;
+}
+
 } // anonymous namespace
 
 namespace mcp {
@@ -96,6 +125,7 @@ server::server(const server::configuration& conf)
     , sse_endpoint_(conf.sse_endpoint)
     , msg_endpoint_(conf.msg_endpoint)
     , mcp_endpoint_(conf.mcp_endpoint)
+    , resource_metadata_url_(conf.resource_metadata_url)
     , thread_pool_(conf.threadpool_size)
     , max_sessions_(conf.max_sessions)
     , session_timeout_(conf.session_timeout)
@@ -773,6 +803,35 @@ void server::set_auth_handler(auth_handler handler) {
     auth_handler_ = handler;
 }
 
+bool server::authorize(const char* endpoint, const httplib::Request& req, httplib::Response& res) {
+    if (!auth_handler_) {
+        return true;
+    }
+    const std::string token = bearer_token(req);
+    if (auth_handler_(endpoint, token)) {
+        return true;
+    }
+    LOG_INFO("Not authorized: ", endpoint);
+
+    // RFC 6750 section 3 and the MCP authorization spec: answer 401 with a
+    // Bearer challenge so clients know to (re)acquire a token.
+    std::string challenge = "Bearer";
+    const char* separator = " ";
+    if (!resource_metadata_url_.empty()) {
+        challenge += separator;
+        challenge += "resource_metadata=\"" + resource_metadata_url_ + "\"";
+        separator = ", ";
+    }
+    if (!token.empty()) {
+        challenge += separator;
+        challenge += "error=\"invalid_token\"";
+    }
+    res.status = 401;
+    res.set_header("WWW-Authenticate", challenge);
+    res.set_content("{\"error\":\"Not authorized.\"}", "application/json");
+    return false;
+}
+
 void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     std::string session_id = generate_session_id();
     std::string session_uri = msg_endpoint_ + "?session_id=" + session_id;
@@ -782,6 +841,10 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
     res.set_header("Access-Control-Allow-Origin", "*");
+
+    if (!authorize("sse", req, res)) {
+        return;
+    }
 
     // Create session-specific event dispatcher
     auto session_dispatcher = std::make_shared<event_dispatcher>();
@@ -933,6 +996,10 @@ void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res)
         return;
     }
     
+    if (!authorize("jsonrpc", req, res)) {
+        return;
+    }
+
     // Get session ID
     auto it = req.params.find("session_id");
     std::string session_id = it != req.params.end() ? it->second : "";
@@ -1061,6 +1128,10 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
+
+    if (!authorize("mcp_post", req, res)) {
+        return;
+    }
 
     // Parse JSON body before the session lookup. An oversized or too-deep body
     // must be rejected here, including for an unauthenticated POST to /mcp.
@@ -1234,6 +1305,9 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
     res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
+    if (!authorize("mcp_get", req, res)) {
+        return;
+    }
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
     if (session_id.empty()) {
@@ -1311,6 +1385,10 @@ void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& r
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
+
+    if (!authorize("delete", req, res)) {
+        return;
+    }
 
     std::string session_id = req.get_header_value("Mcp-Session-Id");
     if (session_id.empty()) {
