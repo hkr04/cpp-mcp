@@ -226,7 +226,7 @@ public:
          * request rejected by the auth handler carries it as the
          * resource_metadata parameter of its WWW-Authenticate challenge.
          */
-        std::string resource_metadata_url;
+        std::string resource_metadata_url{ "" };
 
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
