@@ -17,9 +17,11 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -1577,5 +1579,150 @@ TEST(ThreadPool, DestructionDoesNotRaceDetachedWorkers) {
         thread_pool pool(4, 8, 60000);
         auto value = pool.enqueue([i] { return i; });
         EXPECT_EQ(value.get(), i);
+    }
+}
+
+namespace {
+
+// Server that accepts only the bearer token "secret" and records each call.
+class auth_server {
+public:
+    explicit auth_server(int port, std::string resource_metadata_url = {}) {
+        server::configuration conf;
+        conf.host = "127.0.0.1";
+        conf.port = port;
+        conf.threadpool_size = 2;
+        conf.resource_metadata_url = std::move(resource_metadata_url);
+        server_ = std::make_unique<server>(conf);
+        server_->set_auth_handler([this](const std::string& endpoint, const std::string& token) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            calls_.emplace_back(endpoint, token);
+            return token == "secret";
+        });
+        started_ = server_->start(false);
+    }
+
+    ~auth_server() { server_->stop(); }
+
+    bool started() const { return started_; }
+
+    std::pair<std::string, std::string> last_call() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return calls_.empty() ? std::pair<std::string, std::string>{} : calls_.back();
+    }
+
+private:
+    std::unique_ptr<server> server_;
+    bool started_{false};
+    std::mutex mutex_;
+    std::vector<std::pair<std::string, std::string>> calls_;
+};
+
+const std::string kPing = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
+
+} // namespace
+
+TEST(Authorization, RejectsEveryEndpointWith401AndBearerChallenge) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    auth_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    struct probe {
+        const char* endpoint;
+        httplib::Result result;
+    };
+    probe probes[] = {
+        {"sse", client.Get("/sse")},
+        {"jsonrpc", client.Post("/message", kPing, "application/json")},
+        {"mcp_post", client.Post("/mcp", kPing, "application/json")},
+        {"mcp_get", client.Get("/mcp")},
+        {"delete", client.Delete("/mcp")},
+    };
+    for (auto& p : probes) {
+        SCOPED_TRACE(p.endpoint);
+        ASSERT_TRUE(p.result);
+        EXPECT_EQ(p.result->status, 401);
+        EXPECT_EQ(p.result->get_header_value("WWW-Authenticate"), "Bearer");
+        EXPECT_EQ(p.result->get_header_value("Content-Type"), "application/json");
+        EXPECT_EQ(json::parse(p.result->body)["error"], "Not authorized.");
+    }
+    EXPECT_EQ(server.last_call(), std::make_pair(std::string("delete"), std::string()));
+}
+
+TEST(Authorization, InvalidTokenAndResourceMetadataInChallenge) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    auth_server server(port, "https://example.test/.well-known/oauth-protected-resource");
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const auto missing = client.Post("/mcp", kPing, "application/json");
+    ASSERT_TRUE(missing);
+    EXPECT_EQ(missing->status, 401);
+    EXPECT_EQ(missing->get_header_value("WWW-Authenticate"),
+              R"(Bearer resource_metadata="https://example.test/.well-known/oauth-protected-resource")");
+
+    const auto wrong = client.Post("/mcp", {{"Authorization", "Bearer wrong"}}, kPing, "application/json");
+    ASSERT_TRUE(wrong);
+    EXPECT_EQ(wrong->status, 401);
+    EXPECT_EQ(wrong->get_header_value("WWW-Authenticate"),
+              R"(Bearer resource_metadata="https://example.test/.well-known/oauth-protected-resource", error="invalid_token")");
+    EXPECT_EQ(server.last_call(), std::make_pair(std::string("mcp_post"), std::string("wrong")));
+}
+
+TEST(Authorization, ValidTokenPassesThrough) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    auth_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    // The scheme name is case-insensitive (RFC 6750 / RFC 9110 section 11.1).
+    for (const char* header : {"Bearer secret", "bearer secret", "BEARER   secret"}) {
+        SCOPED_TRACE(header);
+        const auto res = client.Post("/mcp", {{"Authorization", header}}, kPing, "application/json");
+        ASSERT_TRUE(res);
+        // Past the auth check, a ping without a session is rejected for that reason.
+        EXPECT_EQ(res->status, 400);
+        EXPECT_NE(res->body.find("Missing Mcp-Session-Id"), std::string::npos);
+        EXPECT_EQ(server.last_call(), std::make_pair(std::string("mcp_post"), std::string("secret")));
+    }
+
+    const auto message = client.Post("/message", {{"Authorization", "Bearer secret"}}, kPing, "application/json");
+    ASSERT_TRUE(message);
+    EXPECT_EQ(message->status, 202);
+}
+
+TEST(Authorization, MalformedHeadersYieldEmptyToken) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    auth_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    // "Basic" is shorter than "Bearer " and made httplib::get_bearer_token_auth()
+    // throw (HTTP 500). "Basic xsecret" made it return "secret".
+    for (const char* header : {"Basic", "Bearer", "Basic xsecret", "Bearersecret",
+                               "Bearer secret extra", "Token secret"}) {
+        SCOPED_TRACE(header);
+        const auto res = client.Post("/mcp", {{"Authorization", header}}, kPing, "application/json");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 401);
+        EXPECT_EQ(res->get_header_value("WWW-Authenticate"), "Bearer");
+        EXPECT_EQ(server.last_call(), std::make_pair(std::string("mcp_post"), std::string()));
     }
 }

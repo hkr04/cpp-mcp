@@ -40,7 +40,15 @@ using method_handler = std::function<json(const json&, const std::string&)>;
 using tool_handler = method_handler;
 using prompt_handler = method_handler;
 using notification_handler = std::function<void(const json&, const std::string&)>;
-using auth_handler = std::function<bool(const std::string&, const std::string&)>;
+
+// Decides whether an HTTP request may proceed. `endpoint` names the entry point
+// being called: "sse" (GET sse_endpoint), "jsonrpc" (POST msg_endpoint),
+// "mcp_post", "mcp_get" or "delete" (POST/GET/DELETE mcp_endpoint). It is not
+// the JSON-RPC method; the check runs before the request body is parsed.
+// `token` is the bearer token from the Authorization header, or empty if the
+// header is missing, uses another scheme or is malformed.
+// Returns true to let the request through.
+using auth_handler = std::function<bool(const std::string& endpoint, const std::string& token)>;
 using session_cleanup_handler = std::function<void(const std::string&)>;
 
 class event_dispatcher {
@@ -213,6 +221,13 @@ public:
         /** Streamable HTTP endpoint path (2025-03-26 transport) */
         std::string mcp_endpoint{ "/mcp" };
 
+        /**
+         * URL of the OAuth protected resource metadata (RFC 9728). If set, a
+         * request rejected by the auth handler carries it as the
+         * resource_metadata parameter of its WWW-Authenticate challenge.
+         */
+        std::string resource_metadata_url{ "" };
+
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
         /** Maximum concurrent sessions (0 = unlimited) */
@@ -363,9 +378,14 @@ public:
     
     /**
      * @brief Set authentication handler
-     * @param handler Function that takes a token and returns true if valid
-     * @note The handler should return true if the token is valid, otherwise false
-     * @note Not used in the current implementation
+     * @param handler Called with the endpoint name and bearer token of every
+     *        HTTP request (except CORS preflights) before any other processing.
+     *        It returns true to let the request through. On false the server
+     *        answers 401 with a "WWW-Authenticate: Bearer" challenge, adding
+     *        error="invalid_token" when a token was given and
+     *        resource_metadata when configuration::resource_metadata_url is set.
+     *        Without a handler, all requests are accepted.
+     * @note Set the handler before start(); it is read without locking.
      */
     void set_auth_handler(auth_handler handler);
 
@@ -432,6 +452,7 @@ private:
     std::string sse_endpoint_;
     std::string msg_endpoint_;
     std::string mcp_endpoint_;
+    std::string resource_metadata_url_;
     
     // Method handlers
     std::map<std::string, method_handler> method_handlers_;
@@ -486,6 +507,10 @@ private:
     void handle_mcp_post(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_get(const httplib::Request& req, httplib::Response& res);
     void handle_mcp_delete(const httplib::Request& req, httplib::Response& res);
+
+    // Run the auth handler, if any. On rejection fill `res` with a 401
+    // Bearer challenge and return false.
+    bool authorize(const char* endpoint, const httplib::Request& req, httplib::Response& res);
 
     // Parse a single JSON-RPC message from JSON. Moves `params` out of `j`.
     request parse_jsonrpc_message(json& j) const;
