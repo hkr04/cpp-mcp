@@ -228,6 +228,15 @@ public:
          */
         std::string resource_metadata_url{ "" };
 
+        /**
+         * Extra Host names accepted besides the bind host and loopback names
+         * (`localhost`, `127.0.0.0/8`, `::1`). Comparison is case-insensitive
+         * and ignores any port. List every hostname a browser or remote client
+         * will send, including when the server binds to `0.0.0.0` or `::`.
+         * An Origin header is accepted only when its host is in this same set.
+         */
+        std::vector<std::string> allowed_hosts;
+
         unsigned int threadpool_size{ std::thread::hardware_concurrency() };
 
         /** Maximum concurrent sessions (0 = unlimited) */
@@ -453,6 +462,7 @@ private:
     std::string msg_endpoint_;
     std::string mcp_endpoint_;
     std::string resource_metadata_url_;
+    std::vector<std::string> allowed_hosts_;
     
     // Method handlers
     std::map<std::string, method_handler> method_handlers_;
@@ -511,6 +521,11 @@ private:
     // Run the auth handler, if any. On rejection fill `res` with a 401
     // Bearer challenge and return false.
     bool authorize(const char* endpoint, const httplib::Request& req, httplib::Response& res);
+
+    // Reject DNS-rebinding Host values and foreign Origin values with 403.
+    // On success, echo an allowed Origin instead of a wildcard CORS header.
+    bool check_http_request_origin(const httplib::Request& req, httplib::Response& res) const;
+    bool is_allowed_http_host(const std::string& host) const;
 
     // Parse a single JSON-RPC message from JSON. Moves `params` out of `j`.
     request parse_jsonrpc_message(json& j) const;

@@ -135,6 +135,11 @@ srv_conf.port = 8888;
 mcp::server server(srv_conf);
 server.set_server_info("MCP Example Server", "0.1.0"); // Name and version
 
+// HTTP requests are accepted only when Host is the bind host, a loopback name,
+// or an entry in allowed_hosts. A present Origin must use one of those hosts.
+// Browser pages on other origins need an explicit allow-list entry:
+// srv_conf.allowed_hosts = {"app.example"};
+
 // Register tools
 mcp::json hello_handler(const mcp::json& params, const std::string /* session_id */) {
     std::string name = params.contains("name") ? params["name"].get<std::string>() : "World";

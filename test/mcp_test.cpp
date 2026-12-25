@@ -1704,6 +1704,200 @@ TEST(Authorization, ValidTokenPassesThrough) {
     EXPECT_EQ(message->status, 202);
 }
 
+namespace {
+
+const std::string kInitialize =
+    R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})";
+
+httplib::Headers host_origin_headers(const std::string& host, const std::string& origin) {
+    httplib::Headers headers{{"Host", host}};
+    if (!origin.empty()) {
+        headers.emplace("Origin", origin);
+    }
+    return headers;
+}
+
+} // namespace
+
+TEST(HttpOriginHost, RejectsForeignOriginOnMcpSseAndMessage) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    scoped_http_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const std::string host = "127.0.0.1:" + std::to_string(port);
+    const auto headers = host_origin_headers(host, "http://attacker.example");
+
+    const auto init = client.Post("/mcp", headers, kInitialize, "application/json");
+    ASSERT_TRUE(init);
+    EXPECT_EQ(init->status, 403);
+    EXPECT_TRUE(init->get_header_value("Mcp-Session-Id").empty());
+    EXPECT_NE(init->get_header_value("Access-Control-Allow-Origin"), "*");
+    EXPECT_TRUE(init->get_header_value("Access-Control-Allow-Origin").empty());
+
+    const auto message = client.Post("/message", headers, kPing, "application/json");
+    ASSERT_TRUE(message);
+    EXPECT_EQ(message->status, 403);
+
+    const auto mcp_get = client.Get("/mcp", headers);
+    ASSERT_TRUE(mcp_get);
+    EXPECT_EQ(mcp_get->status, 403);
+
+    const auto mcp_delete = client.Delete("/mcp", headers);
+    ASSERT_TRUE(mcp_delete);
+    EXPECT_EQ(mcp_delete->status, 403);
+
+    int sse_status = 0;
+    std::string sse_allow_origin;
+    client.Get("/sse", headers,
+        [&](const httplib::Response& response) {
+            sse_status = response.status;
+            sse_allow_origin = response.get_header_value("Access-Control-Allow-Origin");
+            return false;
+        },
+        [](const char*, size_t) { return false; });
+    EXPECT_EQ(sse_status, 403);
+    EXPECT_NE(sse_allow_origin, "*");
+    EXPECT_TRUE(sse_allow_origin.empty());
+
+    httplib::Headers preflight = headers;
+    preflight.emplace("Access-Control-Request-Method", "POST");
+    const auto options_mcp = client.Options("/mcp", preflight);
+    const auto options_sse = client.Options("/sse", preflight);
+    const auto options_message = client.Options("/message", preflight);
+    ASSERT_TRUE(options_mcp);
+    ASSERT_TRUE(options_sse);
+    ASSERT_TRUE(options_message);
+    EXPECT_EQ(options_mcp->status, 403);
+    EXPECT_EQ(options_sse->status, 403);
+    EXPECT_EQ(options_message->status, 403);
+    EXPECT_NE(options_mcp->get_header_value("Access-Control-Allow-Origin"), "*");
+}
+
+TEST(HttpOriginHost, RejectsForeignHostUsedForDnsRebinding) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    scoped_http_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const std::string rebind_host = "attacker.example:" + std::to_string(port);
+    const auto headers = host_origin_headers(rebind_host, "http://" + rebind_host);
+    const auto init = client.Post("/mcp", headers, kInitialize, "application/json");
+    ASSERT_TRUE(init);
+    EXPECT_EQ(init->status, 403);
+    EXPECT_TRUE(init->get_header_value("Mcp-Session-Id").empty());
+
+    const auto no_origin = client.Post("/mcp", host_origin_headers(rebind_host, ""), kInitialize, "application/json");
+    ASSERT_TRUE(no_origin);
+    EXPECT_EQ(no_origin->status, 403);
+}
+
+TEST(HttpOriginHost, AllowsLoopbackBindHostAndMissingOrigin) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server::configuration conf;
+    conf.host = "localhost";
+    conf.port = port;
+    conf.threadpool_size = 2;
+    server server(conf);
+    ASSERT_TRUE(server.start(false)) << "port " << port;
+
+    // Bind host is localhost; connect to the same name. Host validation is
+    // independent of the TCP destination, so 127.0.0.1 is still sent as Host.
+    httplib::Client client("localhost", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const std::string localhost_host = "localhost:" + std::to_string(port);
+    const std::string loopback_host = "127.0.0.1:" + std::to_string(port);
+
+    const auto no_origin = client.Post("/mcp", host_origin_headers(loopback_host, ""), kInitialize, "application/json");
+    ASSERT_TRUE(no_origin);
+    EXPECT_EQ(no_origin->status, 200);
+    EXPECT_FALSE(no_origin->get_header_value("Mcp-Session-Id").empty());
+    EXPECT_TRUE(no_origin->get_header_value("Access-Control-Allow-Origin").empty());
+
+    const std::string local_origin = "http://" + localhost_host;
+    const auto same_origin = client.Post("/mcp", host_origin_headers(localhost_host, local_origin),
+                                         kInitialize, "application/json");
+    ASSERT_TRUE(same_origin);
+    EXPECT_EQ(same_origin->status, 200);
+    EXPECT_FALSE(same_origin->get_header_value("Mcp-Session-Id").empty());
+    EXPECT_EQ(same_origin->get_header_value("Access-Control-Allow-Origin"), local_origin);
+    EXPECT_NE(same_origin->get_header_value("Access-Control-Allow-Origin"), "*");
+
+    const auto bind_host = client.Post("/mcp", host_origin_headers(localhost_host, ""), kInitialize, "application/json");
+    ASSERT_TRUE(bind_host);
+    EXPECT_EQ(bind_host->status, 200);
+
+    server.stop();
+}
+
+TEST(HttpOriginHost, EchoesAllowedOriginAndAllowsAuthorizationPreflight) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+    scoped_http_server server(port);
+    ASSERT_TRUE(server.started()) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const std::string host = "127.0.0.1:" + std::to_string(port);
+    const std::string origin = "http://" + host;
+    httplib::Headers preflight = host_origin_headers(host, origin);
+    preflight.emplace("Access-Control-Request-Method", "POST");
+    preflight.emplace("Access-Control-Request-Headers", "authorization,content-type");
+
+    const auto options = client.Options("/mcp", preflight);
+    ASSERT_TRUE(options);
+    EXPECT_EQ(options->status, 204);
+    EXPECT_EQ(options->get_header_value("Access-Control-Allow-Origin"), origin);
+    EXPECT_NE(options->get_header_value("Access-Control-Allow-Origin"), "*");
+    EXPECT_NE(options->get_header_value("Access-Control-Allow-Headers").find("Authorization"), std::string::npos);
+}
+
+TEST(HttpOriginHost, ConfiguredAllowedHostIsAccepted) {
+    const int port = ephemeral_loopback_port();
+    ASSERT_GT(port, 0);
+
+    server::configuration conf;
+    conf.host = "127.0.0.1";
+    conf.port = port;
+    conf.threadpool_size = 2;
+    conf.allowed_hosts = {"app.example"};
+    server server(conf);
+    ASSERT_TRUE(server.start(false)) << "port " << port;
+
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(3, 0);
+
+    const std::string host = "app.example:" + std::to_string(port);
+    const std::string origin = "https://app.example:" + std::to_string(port);
+    const auto allowed = client.Post("/mcp", host_origin_headers(host, origin), kInitialize, "application/json");
+    ASSERT_TRUE(allowed);
+    EXPECT_EQ(allowed->status, 200);
+    EXPECT_FALSE(allowed->get_header_value("Mcp-Session-Id").empty());
+    EXPECT_EQ(allowed->get_header_value("Access-Control-Allow-Origin"), origin);
+
+    const auto still_foreign = client.Post("/mcp",
+        host_origin_headers(host, "http://attacker.example"), kInitialize, "application/json");
+    ASSERT_TRUE(still_foreign);
+    EXPECT_EQ(still_foreign->status, 403);
+
+    server.stop();
+}
+
 TEST(Authorization, MalformedHeadersYieldEmptyToken) {
     const int port = ephemeral_loopback_port();
     ASSERT_GT(port, 0);

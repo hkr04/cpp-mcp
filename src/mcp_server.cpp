@@ -10,6 +10,7 @@
 #include <limits>
 #include <sys/stat.h>
 #include <cctype>
+#include <algorithm>
 
 namespace {
 bool file_exists(const std::string& path) {
@@ -112,6 +113,151 @@ std::string bearer_token(const httplib::Request& req) {
     return token;
 }
 
+std::string ascii_lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value;
+}
+
+std::string trim_copy(const std::string& value) {
+    const auto begin = value.find_first_not_of(" \t");
+    if (begin == std::string::npos) {
+        return {};
+    }
+    const auto end = value.find_last_not_of(" \t");
+    return value.substr(begin, end - begin + 1);
+}
+
+bool is_digits(const std::string& value) {
+    if (value.empty()) {
+        return false;
+    }
+    for (unsigned char ch : value) {
+        if (!std::isdigit(ch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Host / Origin authority: hostname, IPv4, or [IPv6], with an optional port.
+bool split_host_port(const std::string& authority, std::string& host) {
+    host.clear();
+    const std::string value = trim_copy(authority);
+    if (value.empty()) {
+        return false;
+    }
+
+    if (value.front() == '[') {
+        const auto close = value.find(']');
+        if (close == std::string::npos || close == 1) {
+            return false;
+        }
+        host = value.substr(1, close - 1);
+        if (close + 1 == value.size()) {
+            return true;
+        }
+        if (value[close + 1] != ':' || !is_digits(value.substr(close + 2))) {
+            return false;
+        }
+        return true;
+    }
+
+    const auto colon = value.rfind(':');
+    if (colon != std::string::npos && value.find(':') == colon) {
+        if (colon == 0 || !is_digits(value.substr(colon + 1))) {
+            return false;
+        }
+        host = value.substr(0, colon);
+        return !host.empty();
+    }
+    if (value.find(':') != std::string::npos) {
+        return false;
+    }
+    host = value;
+    return true;
+}
+
+std::string normalize_hostname(std::string host) {
+    host = ascii_lower(trim_copy(host));
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool is_ipv4_loopback(const std::string& host) {
+    int octets[4] = {0, 0, 0, 0};
+    size_t start = 0;
+    for (int i = 0; i < 4; ++i) {
+        const auto dot = host.find('.', start);
+        const bool last = i == 3;
+        if (last != (dot == std::string::npos)) {
+            return false;
+        }
+        const std::string part = last ? host.substr(start) : host.substr(start, dot - start);
+        if (!is_digits(part) || part.size() > 3) {
+            return false;
+        }
+        octets[i] = std::stoi(part);
+        if (octets[i] > 255) {
+            return false;
+        }
+        start = last ? host.size() : dot + 1;
+    }
+    return octets[0] == 127;
+}
+
+bool is_loopback_hostname(const std::string& host) {
+    return host == "localhost" || host == "::1" || is_ipv4_loopback(host);
+}
+
+// Origin is scheme://host[:port] with no path, query, or fragment.
+bool origin_hostname(const std::string& origin, std::string& host) {
+    const std::string value = trim_copy(origin);
+    const auto scheme_end = value.find("://");
+    if (scheme_end == std::string::npos) {
+        return false;
+    }
+    const std::string scheme = ascii_lower(value.substr(0, scheme_end));
+    if (scheme != "http" && scheme != "https") {
+        return false;
+    }
+    const std::string authority = value.substr(scheme_end + 3);
+    if (authority.empty() || authority.find_first_of("/?#") != std::string::npos) {
+        return false;
+    }
+    return split_host_port(authority, host);
+}
+
+constexpr const char* kCorsAllowHeaders =
+    "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version";
+constexpr const char* kCorsAllowMethods = "GET, POST, DELETE, OPTIONS";
+constexpr const char* kCorsExposeHeaders = "Mcp-Session-Id, MCP-Protocol-Version";
+
+void apply_cors_headers(const httplib::Request& req, httplib::Response& res) {
+    const std::string origin = req.get_header_value("Origin");
+    if (origin.empty()) {
+        return;
+    }
+    res.set_header("Access-Control-Allow-Origin", origin);
+    res.set_header("Vary", "Origin");
+    res.set_header("Access-Control-Allow-Methods", kCorsAllowMethods);
+    res.set_header("Access-Control-Allow-Headers", kCorsAllowHeaders);
+    res.set_header("Access-Control-Expose-Headers", kCorsExposeHeaders);
+}
+
+void reject_forbidden(httplib::Response& res) {
+    res.status = 403;
+    res.set_content(
+        mcp::response::create_error(
+            nullptr,
+            mcp::error_code::invalid_request,
+            "Forbidden").to_json().dump(),
+        "application/json");
+}
+
 } // anonymous namespace
 
 namespace mcp {
@@ -126,6 +272,7 @@ server::server(const server::configuration& conf)
     , msg_endpoint_(conf.msg_endpoint)
     , mcp_endpoint_(conf.mcp_endpoint)
     , resource_metadata_url_(conf.resource_metadata_url)
+    , allowed_hosts_(conf.allowed_hosts)
     , thread_pool_(conf.threadpool_size)
     , max_sessions_(conf.max_sessions)
     , session_timeout_(conf.session_timeout)
@@ -237,13 +384,26 @@ bool server::start(bool blocking) {
     }
     
     LOG_INFO("Starting MCP server on ", host_, ":", port_);
+
+    for (auto& host : allowed_hosts_) {
+        std::string parsed;
+        if (split_host_port(host, parsed)) {
+            host = normalize_hostname(parsed);
+        } else {
+            host = normalize_hostname(host);
+        }
+    }
+
+    // Validate Host and Origin before CORS handling and route dispatch.
+    http_server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+        if (!check_http_request_origin(req, res)) {
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
     
-    // Setup CORS handling
-    http_server_->Options(".*", [](const httplib::Request& req, httplib::Response& res) {
-        res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-        res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+    // Setup CORS handling. Origin has already been validated; echo it.
+    http_server_->Options(".*", [](const httplib::Request&, httplib::Response& res) {
         res.status = 204; // No Content
     });
 
@@ -803,6 +963,42 @@ void server::set_auth_handler(auth_handler handler) {
     auth_handler_ = handler;
 }
 
+bool server::is_allowed_http_host(const std::string& host) const {
+    const std::string normalized = normalize_hostname(host);
+    if (normalized.empty()) {
+        return false;
+    }
+    if (is_loopback_hostname(normalized)) {
+        return true;
+    }
+    if (normalized == normalize_hostname(host_)) {
+        return true;
+    }
+    return std::find(allowed_hosts_.begin(), allowed_hosts_.end(), normalized) != allowed_hosts_.end();
+}
+
+bool server::check_http_request_origin(const httplib::Request& req, httplib::Response& res) const {
+    std::string host;
+    if (!split_host_port(req.get_header_value("Host"), host) || !is_allowed_http_host(host)) {
+        LOG_INFO("Rejected HTTP Host: ", req.get_header_value("Host"));
+        reject_forbidden(res);
+        return false;
+    }
+
+    if (req.has_header("Origin")) {
+        std::string origin_host;
+        const std::string origin = req.get_header_value("Origin");
+        if (!origin_hostname(origin, origin_host) || !is_allowed_http_host(origin_host)) {
+            LOG_INFO("Rejected HTTP Origin: ", origin);
+            reject_forbidden(res);
+            return false;
+        }
+    }
+
+    apply_cors_headers(req, res);
+    return true;
+}
+
 bool server::authorize(const char* endpoint, const httplib::Request& req, httplib::Response& res) {
     if (!auth_handler_) {
         return true;
@@ -840,7 +1036,6 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
     res.set_header("Content-Type", "text/event-stream");
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
-    res.set_header("Access-Control-Allow-Origin", "*");
 
     if (!authorize("sse", req, res)) {
         return;
@@ -986,10 +1181,7 @@ void server::handle_sse(const httplib::Request& req, httplib::Response& res) {
 void server::handle_jsonrpc(const httplib::Request& req, httplib::Response& res) {
     // Setup response headers
     res.set_header("Content-Type", "application/json");
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type");
-    
+
     // Handle OPTIONS request (CORS pre-flight)
     if (req.method == "OPTIONS") {
         res.status = 204; // No Content
@@ -1122,11 +1314,6 @@ request server::parse_jsonrpc_message(json& j) const {
 }
 
 void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res) {
-    // CORS headers
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("mcp_post", req, res)) {
@@ -1299,10 +1486,6 @@ void server::handle_mcp_post(const httplib::Request& req, httplib::Response& res
 }
 
 void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res) {
-    // CORS headers
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("mcp_get", req, res)) {
@@ -1381,9 +1564,6 @@ void server::handle_mcp_get(const httplib::Request& req, httplib::Response& res)
 }
 
 void server::handle_mcp_delete(const httplib::Request& req, httplib::Response& res) {
-    res.set_header("Access-Control-Allow-Origin", "*");
-    res.set_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version");
-    res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
     res.set_header("MCP-Protocol-Version", MCP_VERSION);
 
     if (!authorize("delete", req, res)) {
